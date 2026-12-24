@@ -16,12 +16,23 @@ def _ensure_parent_dir(filepath: Path) -> None:
     filepath.parent.mkdir(parents=True, exist_ok=True)
 
 
+def _write_csv(df: pd.DataFrame, filepath: Path) -> None:
+    """Write to a temporary file first, so a crash never leaves half a file."""
+    _ensure_parent_dir(filepath)
+    temp = filepath.with_name(filepath.name + ".tmp")
+    df.to_csv(temp, index=False)
+    try:
+        temp.replace(filepath)
+    except PermissionError as e:
+        temp.unlink(missing_ok=True)
+        raise PermissionError(e.errno, e.strerror, str(filepath)) from e
+
+
 def write_snapshot_csv(records: list[dict], filepath: Path) -> bool:
     """Write a "latest snapshot" CSV (overwrite every run)."""
     if not records:
         return False
-    _ensure_parent_dir(filepath)
-    pd.DataFrame(records).to_csv(filepath, index=False)
+    _write_csv(pd.DataFrame(records), filepath)
     return True
 
 
@@ -42,14 +53,14 @@ def upsert_history_csv(
     if not records:
         return False
 
-    _ensure_parent_dir(filepath)
     df_new = pd.DataFrame(records)
 
     if filepath.exists():
         try:
-            df_existing = pd.read_csv(filepath)
-        except Exception:
-            # If the existing file is corrupted or unreadable, start fresh.
+            df_existing = pd.read_csv(filepath, dtype={"ConfigHash": str})
+        except (pd.errors.ParserError, pd.errors.EmptyDataError, UnicodeDecodeError):
+            # Unreadable file: keep a copy, then start fresh.
+            filepath.replace(filepath.with_name(filepath.name + ".damaged"))
             df_existing = pd.DataFrame()
         df = pd.concat([df_existing, df_new], ignore_index=True)
     else:
@@ -62,6 +73,6 @@ def upsert_history_csv(
         # Stable sort for nicer browsing in Excel/CSV viewers.
         df = df.sort_values(list(sort_by)).reset_index(drop=True)
 
-    df.to_csv(filepath, index=False)
+    _write_csv(df, filepath)
     return True
 

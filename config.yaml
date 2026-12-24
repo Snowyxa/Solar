@@ -1,16 +1,37 @@
+# ============================================================
+#  Solar Pipeline settings
+#  Change the numbers, save the file, then run: python main.py
+#  Use a dot for decimals: 1.8 (not 1,8)
+# ============================================================
+
+# --- Your home ----------------------------------------------
+home:
+  daily_use_kwh: 10.0     # kWh your home uses per day. CHANGE THIS to your own number.
+                          # 0 = turn the home energy part off
+
+# --- Your battery -------------------------------------------
+battery:
+  count: 1
+  capacity_kwh_per_battery: 10.0
+  max_charge_rate_kw_per_battery: 5.0
+  min_soc: 10             # % - the battery never goes below this
+  max_soc: 90             # % - the battery never charges above this
+  # start_soc: 50         # % - battery level at the start of the first day
+                          # Remove the first # to use it. Without it, we start at min_soc.
+
+# --- Your solar panels --------------------------------------
+solar_panel:
+  count: 7
+  efficiency: 0.2         # 0.2 = 20%
+  area_per_panel_m2: 1.8
+
+system:
+  efficiency: 0.85        # inverter and cable losses. 0.85 = 85% is kept
+
+# --- Where the forecast comes from --------------------------
 location: Deinze
 base_url: https://en.tutiempo.net
 fallback_url: https://en.tutiempo.net/solar-radiation/deinze.html
 max_retries: 3
 retry_delay: 2
 timeout: 10
-solar_panel:
-  count: 7
-  efficiency: 0.2
-  area_per_panel_m2: 1.8
-system:
-  efficiency: 0.85
-battery:
-  count: 1
-  capacity_kwh_per_battery: 10.0
-  max_charge_rate_kw_per_battery: 5.0

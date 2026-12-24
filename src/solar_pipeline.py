@@ -3,178 +3,40 @@
 import requests
 from bs4 import BeautifulSoup
 from datetime import datetime, timedelta
+import calendar
 import re
 import logging
 import pandas as pd
-from pathlib import Path
 import time
 import hashlib
 import json
-from .config import load_config
+from .config import PROJECT_DIR, load_config
+from .home_energy import calculate_home_energy, summarize_home_energy
+from .report import generate_html_report
 from .storage import write_snapshot_csv, upsert_history_csv
 
-# Setup logging (overwrite each run - history is in CSV files)
-logging.basicConfig(
-    level=logging.INFO,
-    format='%(asctime)s - %(message)s',
-    handlers=[
-        logging.FileHandler('solar_pipeline.log', mode='w'),
-        logging.StreamHandler()
-    ]
-)
 logger = logging.getLogger(__name__)
 
-DATA_DIR = Path("data")
+DATA_DIR = PROJECT_DIR / "data"
 # Separate folders so it's obvious what's extracted vs calculated.
 EXTRACTED_DIR = DATA_DIR / "extracted"   # parsed/cleaned data extracted from the website
 PROGNOSIS_DIR = DATA_DIR / "prognosis"   # calculated battery prognosis output
 HISTORY_DIR = DATA_DIR / "history"
 HISTORY_EXTRACTED_DIR = HISTORY_DIR / "extracted"
 HISTORY_PROGNOSIS_DIR = HISTORY_DIR / "prognosis"
-# Legacy folder name used by older versions (kept for compatibility).
-EXPORT_DIR = DATA_DIR / "exports"
 REPORT_FILE = DATA_DIR / "solar_report.html"
 
 
-def generate_html_report(prognosis_data, config, location):
-    """Generate a nice HTML report file."""
-    panel_cfg = config.get('solar_panel', {})
-    battery_cfg = config.get('battery', {})
-    system_eff = config.get('system', {}).get('efficiency', 0.85)
-    
-    total_production = sum(r['Production_kWh'] for r in prognosis_data)
-    avg_charge = sum(r['ChargePercentage'] for r in prognosis_data) / len(prognosis_data)
-    best_day = max(prognosis_data, key=lambda x: x['ChargePercentage'])
-    
-    # Build table rows
-    rows_html = ""
-    for r in prognosis_data:
-        charge_pct = r['ChargePercentage']
-        if charge_pct >= 50:
-            color = "#4CAF50"  # green
-        elif charge_pct >= 25:
-            color = "#FF9800"  # orange
-        else:
-            color = "#f44336"  # red
-        
-        rows_html += f"""
-        <tr>
-            <td>{r['Date']}</td>
-            <td>{r['DayName']}</td>
-            <td>{r['SolarRadiation_kWh_m2']:.2f}</td>
-            <td>{r['Production_kWh']:.2f}</td>
-            <td style="color: {color}; font-weight: bold;">{charge_pct:.1f}%</td>
-            <td><div style="background: linear-gradient(90deg, {color} {charge_pct}%, #333 {charge_pct}%); height: 20px; border-radius: 4px;"></div></td>
-        </tr>"""
-    
-    html = f"""<!DOCTYPE html>
-<html>
-<head>
-    <meta charset="UTF-8">
-    <title>Solar Forecast - {location}</title>
-    <style>
-        * {{ margin: 0; padding: 0; box-sizing: border-box; }}
-        body {{ 
-            font-family: -apple-system, BlinkMacSystemFont, 'Segoe UI', Roboto, sans-serif;
-            background: #1a1a2e; 
-            color: #eee; 
-            padding: 20px;
-            min-height: 100vh;
-        }}
-        .container {{ max-width: 1000px; margin: 0 auto; }}
-        h1 {{ 
-            color: #ffd700; 
-            margin-bottom: 5px;
-            font-size: 28px;
-        }}
-        .subtitle {{ color: #888; margin-bottom: 20px; }}
-        .stats {{ 
-            display: grid; 
-            grid-template-columns: repeat(auto-fit, minmax(200px, 1fr)); 
-            gap: 15px; 
-            margin-bottom: 25px; 
-        }}
-        .stat {{ 
-            background: #252540; 
-            padding: 15px; 
-            border-radius: 8px;
-            border-left: 4px solid #ffd700;
-        }}
-        .stat-label {{ color: #888; font-size: 12px; text-transform: uppercase; }}
-        .stat-value {{ font-size: 24px; font-weight: bold; color: #fff; }}
-        .stat-detail {{ font-size: 12px; color: #666; }}
-        table {{ 
-            width: 100%; 
-            border-collapse: collapse; 
-            background: #252540;
-            border-radius: 8px;
-            overflow: hidden;
-        }}
-        th {{ 
-            background: #1a1a2e; 
-            padding: 12px 8px; 
-            text-align: left;
-            color: #ffd700;
-            font-weight: 600;
-        }}
-        td {{ padding: 10px 8px; border-bottom: 1px solid #333; }}
-        tr:hover {{ background: #2a2a4a; }}
-        .bar-col {{ width: 150px; }}
-        .footer {{ margin-top: 20px; color: #666; font-size: 12px; text-align: center; }}
-    </style>
-</head>
-<body>
-    <div class="container">
-        <h1>☀️ Solar Forecast - {location}</h1>
-        <p class="subtitle">Generated: {datetime.now().strftime('%Y-%m-%d %H:%M')} | Forecast: {prognosis_data[0]['Date']} to {prognosis_data[-1]['Date']}</p>
-        
-        <div class="stats">
-            <div class="stat">
-                <div class="stat-label">System</div>
-                <div class="stat-value">{panel_cfg.get('count', 1)} Panels</div>
-                <div class="stat-detail">{panel_cfg.get('area_per_panel_m2', 1.8)}m² @ {int(panel_cfg.get('efficiency', 0.2)*100)}% eff</div>
-            </div>
-            <div class="stat">
-                <div class="stat-label">Battery</div>
-                <div class="stat-value">{battery_cfg.get('capacity_kwh_per_battery', 10) * battery_cfg.get('count', 1):.0f} kWh</div>
-                <div class="stat-detail">{battery_cfg.get('count', 1)}x {battery_cfg.get('capacity_kwh_per_battery', 10)} kWh</div>
-            </div>
-            <div class="stat">
-                <div class="stat-label">Total Production ({len(prognosis_data)} days)</div>
-                <div class="stat-value">{total_production:.1f} kWh</div>
-                <div class="stat-detail">Avg {total_production/len(prognosis_data):.1f} kWh/day</div>
-            </div>
-            <div class="stat">
-                <div class="stat-label">Avg Charge</div>
-                <div class="stat-value">{avg_charge:.1f}%</div>
-                <div class="stat-detail">Best: {best_day['DayName'][:3]} {best_day['ChargePercentage']:.0f}%</div>
-            </div>
-        </div>
-        
-        <table>
-            <thead>
-                <tr>
-                    <th>Date</th>
-                    <th>Day</th>
-                    <th>Solar (kWh/m²)</th>
-                    <th>Production (kWh)</th>
-                    <th>Charge %</th>
-                    <th class="bar-col">Battery</th>
-                </tr>
-            </thead>
-            <tbody>
-                {rows_html}
-            </tbody>
-        </table>
-        
-        <p class="footer">Solar Pipeline CLI • System efficiency: {int(system_eff*100)}%</p>
-    </div>
-</body>
-</html>"""
-    
-    REPORT_FILE.parent.mkdir(parents=True, exist_ok=True)
-    REPORT_FILE.write_text(html, encoding='utf-8')
-    return REPORT_FILE
+def _setup_logging():
+    """Log to screen and file (overwritten each run - history is in CSV files)."""
+    logging.basicConfig(
+        level=logging.INFO,
+        format='%(asctime)s - %(message)s',
+        handlers=[
+            logging.FileHandler(PROJECT_DIR / 'solar_pipeline.log', mode='w', encoding='utf-8'),
+            logging.StreamHandler()
+        ]
+    )
 
 
 def _config_hash(config: dict) -> str:
@@ -182,7 +44,8 @@ def _config_hash(config: dict) -> str:
     relevant = {
         "location": config.get("location"),
         "solar_panel": config.get("solar_panel", {}),
-        "battery": config.get("battery", {}),
+        # Home energy settings do not change the prognosis, so they stay out of the hash.
+        "battery": {k: v for k, v in config.get("battery", {}).items() if not k.endswith("_soc")},
         "system": config.get("system", {}),
     }
     payload = json.dumps(relevant, sort_keys=True, separators=(",", ":")).encode("utf-8")
@@ -219,7 +82,8 @@ def find_url(location, base_url, fallback_url):
             logger.info(f"Found: {url}")
             return url
     
-    logger.warning(f"Using fallback URL: {fallback_url}")
+    logger.warning(f"WARNING: no forecast page found for '{location}'.")
+    logger.warning(f"The numbers below are for the fallback page: {fallback_url}")
     return fallback_url
 
 
@@ -256,14 +120,13 @@ def parse_date(text, today, index, seen_dates):
             match = re.search(pattern, text_lower)
             if match:
                 day = int(match.group(1))
-                # Determine year - if month is before current month, assume next year
-                current_month = today.month
-                if month_num < current_month or (month_num == current_month and day < today.day):
-                    year = today.year + 1
-                else:
-                    year = today.year
                 try:
-                    date = datetime(year, month_num, day)
+                    # The page shows no year: pick the one closest to today. (The page can
+                    # be a day behind this computer because of time zones.)
+                    date = min((datetime(year, month_num, day)
+                                for year in (today.year - 1, today.year, today.year + 1)
+                                if (month_num, day) != (2, 29) or calendar.isleap(year)),
+                               key=lambda d: abs(d - today))
                     if date not in seen_dates:
                         seen_dates.add(date)
                         return date
@@ -348,7 +211,9 @@ def extract_forecast(html):
             value_kwh = value / 1000
         
         # Get context for date parsing - look further back for date information
-        context_start = max(0, match.start() - 3000)
+        # but never into the previous day's section.
+        previous_end = total_matches[i - 1].end() if i > 0 else 0
+        context_start = max(previous_end, match.start() - 3000)
         context = all_text[context_start:match.start()]
         
         # Try to find the closest date in the context
@@ -492,8 +357,29 @@ def calculate_battery_prognosis(daily_data, config):
     return prognosis
 
 
+def _log_home_energy(home_data, config):
+    """Show the home energy table and the short answer."""
+    battery = config['battery']
+    logger.info("")
+    logger.info(f"HOME ENERGY: {config['home']['daily_use_kwh']:g} kWh per day | "
+                f"battery between {battery['min_soc']:g}% and {battery['max_soc']:g}%")
+    logger.info("-" * 62)
+    logger.info(f"{'Date':<12} {'Day':<10} {'Solar':>8} {'Battery':>9} {'To grid':>9} {'From grid':>10}")
+    logger.info(f"{'':<12} {'':<10} {'kWh':>8} {'end %':>9} {'kWh':>9} {'kWh':>10}")
+    logger.info("-" * 62)
+    for r in home_data:
+        logger.info(f"{r['Date']:<12} {r['DayName']:<10} {r['Production_kWh']:>8.2f} "
+                    f"{r['BatteryEnd_SOC']:>8.1f}% {r['ToGrid_kWh']:>9.2f} {r['FromGrid_kWh']:>10.2f}")
+    logger.info("-" * 62)
+    total = summarize_home_energy(home_data)
+    logger.info(f"Only solar and battery? {total['Answer']}")
+    logger.info(f"Own power: {total['OwnPower_pct']:.0f}% | From grid: {total['FromGrid_kWh']:.1f} kWh | "
+                f"To grid: {total['ToGrid_kWh']:.1f} kWh")
+
+
 def run_pipeline(config=None):
     """Run complete pipeline: scrape -> calculate -> export"""
+    _setup_logging()
     if config is None:
         config = load_config()
     
@@ -522,14 +408,24 @@ def run_pipeline(config=None):
     
     # Calculate prognosis
     prognosis_data = calculate_battery_prognosis(daily_data, config)
+    home_data = calculate_home_energy(prognosis_data, config)
     cfg_hash = _config_hash(config)
     for rec in prognosis_data:
         rec["ConfigHash"] = cfg_hash
     
-    # Write "latest snapshot" files (the GUI reads these).
+    dates = [datetime.strptime(r['Date'], '%Y-%m-%d') for r in daily_data]
+    if (dates[-1] - dates[0]).days + 1 != len(dates):
+        logger.warning("WARNING: some days are missing in the forecast, so totals may be off.")
+
+    # Write "latest snapshot" files.
     write_snapshot_csv(daily_data, EXTRACTED_DIR / "daily_forecast.csv")
     write_snapshot_csv(hourly_data, EXTRACTED_DIR / "hourly_detail.csv")
     write_snapshot_csv(prognosis_data, PROGNOSIS_DIR / "battery_prognosis.csv")
+    if home_data:
+        write_snapshot_csv(home_data, PROGNOSIS_DIR / "home_energy.csv")
+    else:
+        # Feature is off: do not leave an outdated file behind.
+        (PROGNOSIS_DIR / "home_energy.csv").unlink(missing_ok=True)
 
     # Append to history (no redundant duplicates).
     upsert_history_csv(
@@ -565,6 +461,14 @@ def run_pipeline(config=None):
         sort_by=["Date", "FetchedAt", "ConfigHash"],
     )
     
+    if home_data:
+        upsert_history_csv(
+            home_data,
+            HISTORY_PROGNOSIS_DIR / "home_energy.csv",
+            dedupe_subset=[k for k in home_data[0] if k != "FetchedAt"],
+            sort_by=["Date", "FetchedAt"],
+        )
+    
     # Show results
     panel_cfg = config.get('solar_panel', {})
     battery_cfg = config.get('battery', {})
@@ -589,7 +493,9 @@ def run_pipeline(config=None):
     logger.info(f"Best day: {best_day['Date']} ({best_day['DayName']}) - {best_day['ChargePercentage']:.1f}%")
     
     # Generate HTML report
-    report_path = generate_html_report(prognosis_data, config, location)
+    if home_data:
+        _log_home_energy(home_data, config)
+    report_path = generate_html_report(prognosis_data, home_data, config, location, REPORT_FILE)
     logger.info(f"Report: {report_path}")
     logger.info("=" * 50)
     
