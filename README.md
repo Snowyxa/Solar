@@ -1,96 +1,87 @@
-# Solar Pipeline
+# Solar Pipeline (GUI Version)
 
-Beginner-friendly solar forecast → energy estimate → battery charge prognosis.
+Solar forecast for the next 15 days, and a check if your home can run on solar and battery alone.
 
-This project downloads a 15‑day solar radiation forecast (kWh/m²), estimates how much energy your solar panels could produce (kWh), then estimates how much of that could charge your batteries.
+## Installation
+You need Python 3.8 or newer.
 
-## Project Overview
-- Pulls solar radiation forecast (daily + hourly) from tutiempo.net.
-- Calculates per-panel and total system yield, plus chargeable energy for your batteries.
-- Lets you change key numbers (panel count, efficiency from datasheet, battery count/capacity) in one place or via a GUI form.
+```bash
+pip install -r requirements.txt
+```
 
-
-## Installation / Setup
-1. Install **Python 3.8+** (make sure it's added to PATH).
-2. Install dependencies (run in this project folder):
-
-   ```bash
-   pip install -r requirements.txt
-   ```
-
-## How to Run
-
-**Run the pipeline** (downloads forecast + exports CSVs + opens GUI):
-
+## Usage
 ```bash
 python main.py
 ```
 
-**Run headless** (no GUI — recommended for daily automation / Task Scheduler):
+A window opens and gets the forecast.
 
-```bash
-python main.py --no-gui
-```
+1. Fill in your numbers on the left.
+2. Click **Save and update**.
+3. Read the answer at the top.
 
-> **Tip:** Use the toggle switch to flip between **Latest** results and **History** view.
+| Button | What it does |
+|--------|--------------|
+| **Save and update** | Saves your numbers and gets a new forecast |
+| **Try without saving** | Shows the result, but does not save your numbers |
+| **Open report** | Opens the result in your browser |
+| **Dark mode / Light mode** | Changes the look. It remembers your choice |
 
-## Configuration (what you can change and why)
-All user settings live in `config.yaml` (or use the GUI form). You only change numbers here — no code changes needed.
-- `solar_panel.count` — number of panels.
-- `solar_panel.efficiency` — **Research your panel model and get the exact efficiency from the manufacturer datasheet** (look for "Module Efficiency" at STC conditions). Enter as decimal (0.20 = 20%) or percentage (20).
-- `solar_panel.area_per_panel_m2` — size of one panel.
-- `battery.count` — how many batteries.
-- `battery.capacity_kwh_per_battery` — storage per battery (kWh).
-- `battery.max_charge_rate_kw_per_battery` — charge speed per battery (kW).
-- `system.efficiency` — inverter/wiring efficiency (fraction).
+Optional:
+- `python main.py --no-gui` runs without the window (for Task Scheduler)
+- `python main.py --source open-meteo` tries the other forecast source
+- `python main.py --soc 65` starts with the battery at 65%
 
-## Prognosis / Calculations (with math examples)
-### Key ideas (plain language)
-- Solar radiation is shown as **kWh per square meter** (kWh/m²).
-- Your panels turn a fraction of that sunlight into electricity (efficiency).
-- More panels → more total area → more energy.
-- Batteries have a total storage limit (kWh) and a maximum charge speed (kW).
+## Configuration
+You can change these in the window, or in `config.yaml`:
 
-### Formulas (per day)
-- Per-panel yield: $$Y_{panel} = R_{kWh/m^2} \times A_{panel} \times \eta_{panel} \times \eta_{system}$$
-- Total yield (all panels): $$Y_{total} = Y_{panel} \times N_{panels}$$
-- Battery capacity (all batteries): $$C_{batt} = C_{one} \times N_{batt}$$
-- Max chargeable energy (8h charge window): $$E_{charge} = \min\big(C_{batt},\ (P_{rate\_one} \times N_{batt}) \times 8,\ Y_{total}\big)$$
-- Charge percent: $$\text{Charge\%} = \frac{E_{charge}}{C_{batt}} \times 100$$
+| Setting | Description |
+|---------|-------------|
+| `source` | **New:** where the forecast comes from (see below) |
+| `location` | Your town |
+| `home.daily_use_kwh` | **New:** kWh your home uses per day (0 = off) |
+| `battery.min_soc` | **New:** lowest battery level (%) |
+| `battery.max_soc` | **New:** highest battery level (%) |
+| `battery.start_soc` | **New, optional:** battery level at the start of the first day (%). Default: `min_soc` |
+| `battery.count` | Number of batteries |
+| `battery.capacity_kwh_per_battery` | Storage per battery (kWh) |
+| `battery.max_charge_rate_kw_per_battery` | Charge speed per battery (kW). Only used for "Battery charge" |
+| `solar_panel.count` | Number of panels |
+| `solar_panel.efficiency` | Panel efficiency (0.20 = 20%) |
+| `solar_panel.area_per_panel_m2` | Size of one panel (m²) |
+| `system.efficiency` | Inverter/wiring efficiency (only in `config.yaml`) |
 
-Also:
-- Battery storage total: $$\text{Storage}_{total} = \text{capacity\_kwh\_per\_battery} \times N_{batt}$$
+An old `config.yaml` still works.
 
+## Forecast source
 
----
+| Source | Good to know |
+|--------|--------------|
+| `tutiempo` | The default, same as before |
+| `open-meteo` | Free weather service, no account needed. Shows about 14 days |
 
-**Worked example** (based on typical defaults in `config.yaml`):
-- Panels: `N_panels = 7`, `A_panel = 1.8 m²`, `η_panel = 0.20` (20% from datasheet), `η_system = 0.85`.
-- Batteries: `N_batt = 1`, `C_one = 10 kWh`, `P_rate_one = 5 kW`.
-- Forecast for the day: `R = 1.10 kWh/m²`.
-- Per-panel yield: $$Y_{panel} = 1.10 \times 1.8 \times 0.20 \times 0.85 \approx 0.3366\ \text{kWh}$$
-- Total yield: $$Y_{total} = 0.3366 \times 7 \approx 2.36\ \text{kWh}$$
-- Battery capacity: $$C_{batt} = 10\ \text{kWh}$$
-- Chargeable: $$E_{charge} = \min(10,\ 5 \times 8,\ 2.36) = 2.36\ \text{kWh}$$
-- Charge %: $$\text{Charge\%} = 2.36 / 10 \times 100 \approx 23.6\%$$
+The two can give different numbers. Try both, and keep the one closest to what your panels really make.
 
-What to tweak to see different outcomes:
-- Change `count` for panels or batteries to model larger/smaller systems.
-- Adjust `capacity_kwh_per_battery` and `max_charge_rate_kw_per_battery` to explore storage and charge-speed limits.
-- Update `efficiency` to match your exact panel datasheet value.
+## How it works
+Each day:
+1. Solar goes to your home first.
+2. Solar left over charges the battery up to `max_soc`. The rest goes to the grid.
+3. Not enough solar? The battery helps down to `min_soc`. The rest comes from the grid.
+
+It counts per day, not per hour, so you may still use a little grid power at night.
 
 ## Outputs
 
-After running, you'll find your results in:
+| File | Description |
+|------|-------------|
+| `data/solar_report.html` | **New:** visual report - open in browser |
+| `data/prognosis/home_energy.csv` | **New:** battery level, to grid and from grid per day |
+| `data/prognosis/battery_prognosis.csv` | Solar production and charge % per day |
+| `data/extracted/` | Solar radiation per day and per hour |
+| `data/history/` | Results from earlier runs |
 
-| File | What it contains |
-|------|------------------|
-| `data/extracted/daily_forecast.csv` | Daily solar radiation forecast (parsed from website) |
-| `data/extracted/hourly_detail.csv` | Hourly solar radiation (parsed from website) |
-| `data/prognosis/battery_prognosis.csv` | Calculated results: yields, chargeable energy, and charge % |
+**Updating?** Older versions mixed up days in the hourly file. Delete `data/history/extracted/hourly_detail.csv` once to start clean.
 
-## History (no duplicates / no redundant rows)
-The pipeline also keeps a history of **changes** over time (it won’t keep adding the same row again and again if nothing changed):
-- `data/history/extracted/daily_forecast.csv`
-- `data/history/extracted/hourly_detail.csv`
-- `data/history/prognosis/battery_prognosis.csv` — includes a `ConfigHash` so different system settings can coexist cleanly
+## Versions
+- `GuiVersion`: this version, with a window and buttons.
+- [`main`](https://github.com/Snowyxa/Solar/tree/main): the same, without a window. Good for automatic runs.

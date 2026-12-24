@@ -3,43 +3,50 @@
 import requests
 from bs4 import BeautifulSoup
 from datetime import datetime, timedelta
+import calendar
 import re
 import logging
 import pandas as pd
-from pathlib import Path
 import time
 import hashlib
 import json
-from .config import load_config
+from .config import DEFAULT_CONFIG, PROJECT_DIR, load_config
+from .home_energy import calculate_home_energy, summarize_home_energy
+from .open_meteo import fetch_open_meteo
+from .report import generate_html_report
 from .storage import write_snapshot_csv, upsert_history_csv
 
-# Setup logging
-logging.basicConfig(
-    level=logging.INFO,
-    format='%(asctime)s - %(levelname)s - %(message)s',
-    handlers=[
-        logging.FileHandler('solar_pipeline.log'),
-        logging.StreamHandler()
-    ]
-)
 logger = logging.getLogger(__name__)
 
-DATA_DIR = Path("data")
+DATA_DIR = PROJECT_DIR / "data"
 # Separate folders so it's obvious what's extracted vs calculated.
 EXTRACTED_DIR = DATA_DIR / "extracted"   # parsed/cleaned data extracted from the website
 PROGNOSIS_DIR = DATA_DIR / "prognosis"   # calculated battery prognosis output
 HISTORY_DIR = DATA_DIR / "history"
 HISTORY_EXTRACTED_DIR = HISTORY_DIR / "extracted"
 HISTORY_PROGNOSIS_DIR = HISTORY_DIR / "prognosis"
-# Legacy folder name used by older versions (kept for compatibility).
-EXPORT_DIR = DATA_DIR / "exports"
+REPORT_FILE = DATA_DIR / "solar_report.html"
+
+
+def _setup_logging():
+    """Log to screen and file (overwritten each run - history is in CSV files)."""
+    logging.basicConfig(
+        level=logging.INFO,
+        format='%(asctime)s - %(message)s',
+        handlers=[
+            logging.FileHandler(PROJECT_DIR / 'solar_pipeline.log', mode='w', encoding='utf-8'),
+            logging.StreamHandler()
+        ]
+    )
+
 
 def _config_hash(config: dict) -> str:
     """Stable hash for the parts of config that affect prognosis calculations."""
     relevant = {
         "location": config.get("location"),
         "solar_panel": config.get("solar_panel", {}),
-        "battery": config.get("battery", {}),
+        # Home energy settings do not change the prognosis, so they stay out of the hash.
+        "battery": {k: v for k, v in config.get("battery", {}).items() if not k.endswith("_soc")},
         "system": config.get("system", {}),
     }
     payload = json.dumps(relevant, sort_keys=True, separators=(",", ":")).encode("utf-8")
@@ -50,25 +57,20 @@ def fetch_html(url, max_retries, retry_delay, timeout):
     """Fetch HTML with retry logic"""
     for attempt in range(1, max_retries + 1):
         try:
-            logger.info(f"Fetching: {url} (attempt {attempt}/{max_retries})")
             response = requests.get(url, headers={'User-Agent': 'Mozilla/5.0'}, timeout=timeout)
             response.raise_for_status()
-            logger.info(f"Success ({len(response.text)} bytes)")
             return response.text
         except requests.RequestException as e:
-            logger.warning(f"Attempt {attempt} failed: {e}")
             if attempt < max_retries:
                 time.sleep(retry_delay * attempt)
-    
-    logger.error(f"All {max_retries} attempts failed")
+            else:
+                logger.error(f"Failed to fetch data after {max_retries} attempts: {e}")
     return None
 
 
 def find_url(location, base_url, fallback_url):
     """Find solar radiation URL for location"""
-    logger.info(f"Finding URL for {location}")
-    
-    location_lower = location.lower().replace(' ', '-')
+    location_lower = str(location).lower().replace(' ', '-')
     urls = [
         f"{base_url}/solar-radiation/{location_lower}.html",
         f"{base_url}/solar-radiation/{location_lower.replace('-', '_')}.html",
@@ -81,7 +83,13 @@ def find_url(location, base_url, fallback_url):
             logger.info(f"Found: {url}")
             return url
     
-    logger.warning(f"Using fallback URL: {fallback_url}")
+    if fallback_url == DEFAULT_CONFIG['fallback_url'] and location_lower != 'deinze':
+        # The default fallback page is Deinze: wrong numbers for any other town.
+        logger.error(f"Tutiempo has no page for '{location}', or it cannot be reached.")
+        return None
+    
+    logger.warning(f"WARNING: no forecast page found for '{location}'.")
+    logger.warning(f"The numbers below are for the fallback page: {fallback_url}")
     return fallback_url
 
 
@@ -118,14 +126,13 @@ def parse_date(text, today, index, seen_dates):
             match = re.search(pattern, text_lower)
             if match:
                 day = int(match.group(1))
-                # Determine year - if month is before current month, assume next year
-                current_month = today.month
-                if month_num < current_month or (month_num == current_month and day < today.day):
-                    year = today.year + 1
-                else:
-                    year = today.year
                 try:
-                    date = datetime(year, month_num, day)
+                    # The page shows no year: pick the one closest to today. (The page can
+                    # be a day behind this computer because of time zones.)
+                    date = min((datetime(year, month_num, day)
+                                for year in (today.year - 1, today.year, today.year + 1)
+                                if (month_num, day) != (2, 29) or calendar.isleap(year)),
+                               key=lambda d: abs(d - today))
                     if date not in seen_dates:
                         seen_dates.add(date)
                         return date
@@ -210,7 +217,9 @@ def extract_forecast(html):
             value_kwh = value / 1000
         
         # Get context for date parsing - look further back for date information
-        context_start = max(0, match.start() - 3000)
+        # but never into the previous day's section.
+        previous_end = total_matches[i - 1].end() if i > 0 else 0
+        context_start = max(previous_end, match.start() - 3000)
         context = all_text[context_start:match.start()]
         
         # Try to find the closest date in the context
@@ -296,18 +305,9 @@ def extract_forecast(html):
                 # Recalculate day name from date to ensure accuracy
                 record['DayName'] = date_obj.strftime('%A')
                 
-                # Log if dates seem out of order
-                if i > 0:
-                    prev_date = datetime.strptime(unique_daily_data[i-1]['Date'], '%Y-%m-%d')
-                    days_diff = (date_obj - prev_date).days
-                    if days_diff != 1:
-                        logger.warning(f"Date gap detected: {unique_daily_data[i-1]['Date']} to {record['Date']} ({days_diff} days)")
-            except ValueError as e:
-                logger.error(f"Invalid date format in record: {record['Date']} - {e}")
+            except ValueError:
+                pass
     
-    logger.info(f"Extracted {len(unique_daily_data)} unique daily records and {len(hourly_data)} hourly records")
-    if unique_daily_data:
-        logger.info(f"Date range: {unique_daily_data[0]['Date']} ({unique_daily_data[0]['DayName']}) to {unique_daily_data[-1]['Date']} ({unique_daily_data[-1]['DayName']})")
     return unique_daily_data, hourly_data
 
 
@@ -362,48 +362,81 @@ def calculate_battery_prognosis(daily_data, config):
             'TotalChargeRate_kW': round(total_charge_rate_kw, 3),
             'Chargeable_kWh': round(chargeable, 6),
             'ChargePercentage': round(charge_pct, 2),
+            'Production_kWh': round(total_yield, 2),
         })
     
     return prognosis
 
 
+def _log_home_energy(home_data, config):
+    """Show the home energy table and the short answer."""
+    battery = config['battery']
+    logger.info("")
+    logger.info(f"HOME ENERGY: {config['home']['daily_use_kwh']:g} kWh per day | "
+                f"battery between {battery['min_soc']:g}% and {battery['max_soc']:g}%")
+    logger.info("-" * 62)
+    logger.info(f"{'Date':<12} {'Day':<10} {'Solar':>8} {'Battery':>9} {'To grid':>9} {'From grid':>10}")
+    logger.info(f"{'':<12} {'':<10} {'kWh':>8} {'end %':>9} {'kWh':>9} {'kWh':>10}")
+    logger.info("-" * 62)
+    for r in home_data:
+        logger.info(f"{r['Date']:<12} {r['DayName']:<10} {r['Production_kWh']:>8.2f} "
+                    f"{r['BatteryEnd_SOC']:>8.1f}% {r['ToGrid_kWh']:>9.2f} {r['FromGrid_kWh']:>10.2f}")
+    logger.info("-" * 62)
+    total = summarize_home_energy(home_data)
+    logger.info(f"Only solar and battery? {total['Answer']}")
+    logger.info(f"Own power: {total['OwnPower_pct']:.0f}% | From grid: {total['FromGrid_kWh']:.1f} kWh | "
+                f"To grid: {total['ToGrid_kWh']:.1f} kWh")
+
+
+def get_forecast(config):
+    """Get (daily, hourly) rows from the chosen source. Empty when it fails."""
+    def fetch(url):
+        return fetch_html(url, config['max_retries'], config['retry_delay'], config['timeout'])
+
+    if config['source'] == 'open-meteo':
+        return fetch_open_meteo(config['location'], fetch)
+    url = find_url(config['location'], config['base_url'], config['fallback_url'])
+    html = fetch(url) if url else None
+    return extract_forecast(html) if html else ([], [])
+
+
 def run_pipeline(config=None):
     """Run complete pipeline: scrape -> calculate -> export"""
+    _setup_logging()
     if config is None:
         config = load_config()
     
-    logger.info("=" * 60)
-    logger.info("SOLAR PIPELINE - COMPLETE WORKFLOW")
-    logger.info("=" * 60)
+    location = config['location']
+    logger.info(f"")
+    logger.info(f"Solar Pipeline - {location}")
+    logger.info("=" * 50)
     
-    # Find URL
-    url = find_url(config['location'], config['base_url'], config['fallback_url'])
-    if not url:
-        logger.error("Could not find URL")
-        return False
-    
-    # Fetch HTML
-    html = fetch_html(url, config['max_retries'], config['retry_delay'], config['timeout'])
-    if not html:
-        logger.error("Could not fetch HTML")
-        return False
-    
-    # Extract forecast
-    daily_data, hourly_data = extract_forecast(html)
+    daily_data, hourly_data = get_forecast(config)
     if not daily_data:
-        logger.warning("No data extracted")
+        other = 'open-meteo' if config['source'] == 'tutiempo' else 'tutiempo'
+        logger.error(f"No forecast data found. You can try the other source: python main.py --source {other}")
         return False
     
     # Calculate prognosis
     prognosis_data = calculate_battery_prognosis(daily_data, config)
+    home_data = calculate_home_energy(prognosis_data, config)
     cfg_hash = _config_hash(config)
     for rec in prognosis_data:
         rec["ConfigHash"] = cfg_hash
     
-    # Write "latest snapshot" files (the GUI reads these).
+    dates = [datetime.strptime(r['Date'], '%Y-%m-%d') for r in daily_data]
+    if (dates[-1] - dates[0]).days + 1 != len(dates):
+        logger.warning("WARNING: some days are missing in the forecast, so totals may be off.")
+
+    # Write "latest snapshot" files.
     write_snapshot_csv(daily_data, EXTRACTED_DIR / "daily_forecast.csv")
     write_snapshot_csv(hourly_data, EXTRACTED_DIR / "hourly_detail.csv")
     write_snapshot_csv(prognosis_data, PROGNOSIS_DIR / "battery_prognosis.csv")
+    if home_data:
+        write_snapshot_csv(home_data, PROGNOSIS_DIR / "home_energy.csv")
+    else:
+        # Feature is off: do not leave an outdated file behind.
+        (PROGNOSIS_DIR / "home_energy.csv").unlink(missing_ok=True)
 
     # Append to history (no redundant duplicates).
     upsert_history_csv(
@@ -442,15 +475,42 @@ def run_pipeline(config=None):
         sort_by=["Date", "FetchedAt", "ConfigHash"],
     )
     
-    # Show results
-    logger.info("\nBattery Charge Prognosis (first 7 days):")
-    logger.info("-" * 60)
-    for record in prognosis_data[:7]:
-        logger.info(f"{record['Date']}: {record['SolarRadiation_kWh_m2']:.3f} kWh/m2 -> "
-                   f"{record['ChargePercentage']:.1f}% charge")
+    if home_data:
+        upsert_history_csv(
+            home_data,
+            HISTORY_PROGNOSIS_DIR / "home_energy.csv",
+            dedupe_subset=[k for k in home_data[0] if k != "FetchedAt"],
+            sort_by=["Date", "FetchedAt"],
+        )
     
-    logger.info("=" * 60)
-    logger.info("PIPELINE COMPLETED")
-    logger.info("=" * 60)
+    # Show results
+    panel_cfg = config.get('solar_panel', {})
+    battery_cfg = config.get('battery', {})
+    
+    logger.info(f"")
+    logger.info(f"System: {panel_cfg.get('count', 1)} panels | {battery_cfg.get('count', 1)}x {battery_cfg.get('capacity_kwh_per_battery', 10)} kWh battery")
+    logger.info(f"Forecast: {prognosis_data[0]['Date']} to {prognosis_data[-1]['Date']} ({len(prognosis_data)} days)")
+    logger.info("-" * 50)
+    logger.info(f"{'Date':<12} {'Day':<10} {'Solar':>8} {'Prod':>8} {'Charge':>8}")
+    logger.info(f"{'':<12} {'':<10} {'kWh/m²':>8} {'kWh':>8} {'%':>8}")
+    logger.info("-" * 50)
+    
+    total_production = 0
+    for record in prognosis_data:
+        total_production += record['Production_kWh']
+        logger.info(f"{record['Date']:<12} {record['DayName']:<10} {record['SolarRadiation_kWh_m2']:>8.2f} {record['Production_kWh']:>8.2f} {record['ChargePercentage']:>7.1f}%")
+    
+    logger.info("-" * 50)
+    avg_charge = sum(r['ChargePercentage'] for r in prognosis_data) / len(prognosis_data)
+    best_day = max(prognosis_data, key=lambda x: x['ChargePercentage'])
+    logger.info(f"Total production: {total_production:.1f} kWh | Avg charge: {avg_charge:.1f}%")
+    logger.info(f"Best day: {best_day['Date']} ({best_day['DayName']}) - {best_day['ChargePercentage']:.1f}%")
+    
+    # Generate HTML report
+    if home_data:
+        _log_home_energy(home_data, config)
+    report_path = generate_html_report(prognosis_data, home_data, config, location, REPORT_FILE)
+    logger.info(f"Report: {report_path}")
+    logger.info("=" * 50)
     
     return True
