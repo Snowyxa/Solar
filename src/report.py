@@ -61,7 +61,7 @@ summary { cursor: pointer; font-weight: 600; }
 details .scroll { margin-top: 10px; }
 footer { font-size: 13px; margin-top: 24px; }
 a { color: inherit; }
-@media (max-width: 520px) { h1 { font-size: 27px; } .numbers b { font-size: 19px; } .level { display: none; } .card { padding: 16px; } }
+@media (max-width: 520px) { h1 { font-size: 27px; } .numbers b { font-size: 19px; } .level { display: none; } .card { padding: 16px; } th, td { padding: 9px 6px; } }
 """
 
 # Starts with the light/dark setting of the computer. The button changes it and remembers it.
