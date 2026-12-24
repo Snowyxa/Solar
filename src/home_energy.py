@@ -60,6 +60,7 @@ def calculate_home_energy(prognosis_data: list[dict], config: dict) -> list[dict
             'ToGrid_kWh': round(to_grid, 2),
             'FromGrid_kWh': round(from_grid, 2),
             'GridFree': 'yes' if from_grid < _TINY else 'no',
+            'Source': day.get('Source', ''),
             'FetchedAt': day.get('FetchedAt', ''),
         })
     return rows
@@ -70,6 +71,17 @@ def _production(day: dict, config: dict) -> float:
     panel = config['solar_panel']
     return (day['SolarRadiation_kWh_m2'] * panel['count'] * panel['area_per_panel_m2']
             * panel['efficiency'] * config['system']['efficiency'])
+
+
+def headline(total: dict) -> tuple[str, str]:
+    """The answer in plain words: (title, one sentence)."""
+    days = total['Days']
+    grid_days = days - total['GridFreeDays']
+    if grid_days == 0:
+        return "Yes, solar and battery are enough", f"No grid power needed for the next {days} days."
+    if grid_days == days:
+        return "No, you still need the grid", f"You need some grid power on all {days} days."
+    return "No, you still need the grid", f"You need grid power on {grid_days} of the next {days} days."
 
 
 def summarize_home_energy(rows: list[dict]) -> dict:

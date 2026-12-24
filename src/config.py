@@ -11,7 +11,10 @@ import yaml
 PROJECT_DIR = Path(__file__).resolve().parent.parent
 CONFIG_FILE = PROJECT_DIR / "config.yaml"
 
+SOURCES = ('tutiempo', 'open-meteo')
+
 DEFAULT_CONFIG = {
+    'source': 'tutiempo',
     'location': 'Deinze',
     'base_url': 'https://en.tutiempo.net',
     'fallback_url': 'https://en.tutiempo.net/solar-radiation/deinze.html',
@@ -73,6 +76,8 @@ def _number(config: dict, section: str, key: str, low: float, high: float = math
 
 def validate_config(config: Dict[str, Any]) -> Dict[str, Any]:
     """Check the numbers, so a typo gives a clear message and not a wrong forecast."""
+    if config['source'] not in SOURCES:
+        raise ConfigError(f"source must be {' or '.join(SOURCES)}, but it is '{config['source']}'.")
     _number(config, 'home', 'daily_use_kwh', 0)
     for key in ('count', 'area_per_panel_m2'):
         _number(config, 'solar_panel', key, 0)

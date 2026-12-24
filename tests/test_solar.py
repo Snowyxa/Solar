@@ -1,5 +1,6 @@
 """Run with: python -m pytest"""
 
+import json
 import sys
 from datetime import datetime, timedelta
 from pathlib import Path
@@ -13,6 +14,7 @@ from src import config as config_module
 from src import solar_pipeline
 from src.config import ConfigError, load_config
 from src.home_energy import calculate_home_energy, summarize_home_energy
+from src.open_meteo import fetch_open_meteo
 from src.storage import upsert_history_csv
 
 
@@ -121,6 +123,7 @@ def test_efficiency_as_percent(write_config):
     ("battery:\n  max_soc: 120\n", "between 0 and 100"),
     ("battery:\n  min_soc: 0.2\n", "Write 20"),
     ("battery: 10\n", "section"),
+    ("source: google\n", "tutiempo or open-meteo"),
     ("battery:\n count: 1\n   min_soc: 3\n", "could not be read"),
 ])
 def test_wrong_settings_give_clear_message(write_config, text, message):
@@ -157,6 +160,38 @@ def test_each_day_gets_only_its_own_hours(offset):
         assert sum(hours) == pytest.approx(day["SolarRadiation_Wh_m2"])
 
 
+def test_unknown_town_never_shows_deinze(monkeypatch):
+    monkeypatch.setattr(solar_pipeline, "fetch_html", lambda *a: None)
+    default = config_module.DEFAULT_CONFIG
+    args = default["base_url"], default["fallback_url"]
+    assert solar_pipeline.find_url("Nowhere", *args) is None
+    assert solar_pipeline.find_url("Deinze", *args) == default["fallback_url"]
+
+
+def fake_open_meteo(url):
+    """Two complete days, and a third one that has no numbers yet at the end."""
+    if "geocoding" in url:
+        known = "name=New+York" in url
+        return json.dumps({"results": [{"name": "New York", "latitude": 1, "longitude": 2}]} if known else {})
+    times = [f"2026-06-{day:02d}T{hour:02d}:00" for day in (1, 2, 3) for hour in range(24)]
+    watts = [500 if t.endswith(("T12:00", "T13:00")) else 0 for t in times]
+    watts[-3:] = [None] * 3
+    return json.dumps({"hourly": {"time": times, "shortwave_radiation": watts}})
+
+
+def test_open_meteo_uses_only_complete_days():
+    daily, hourly = fetch_open_meteo("New-York", fake_open_meteo)
+    assert [d["Date"] for d in daily] == ["2026-06-01", "2026-06-02"]
+    assert [d["SolarRadiation_kWh_m2"] for d in daily] == [1, 1]
+    assert len(hourly) == 4
+    assert set(daily[0]) == set(solar_pipeline.extract_forecast(fake_page(datetime.now()))[0][0])
+
+
+def test_open_meteo_problems_give_no_data():
+    assert fetch_open_meteo("Nowhere", fake_open_meteo) == ([], [])
+    assert fetch_open_meteo("Deinze", lambda url: None) == ([], [])
+
+
 def test_damaged_history_is_kept(tmp_path):
     path = tmp_path / "history.csv"
     path.write_text('a,b\n1,2\n1,2,3,4\n')
@@ -181,10 +216,10 @@ def test_full_run_twice(offline, write_config):
     assert solar_pipeline.run_pipeline(config) and solar_pipeline.run_pipeline(config)
     assert len(pd.read_csv(offline / "PROGNOSIS_DIR" / "home_energy.csv")) == 3
     assert len(pd.read_csv(offline / "HISTORY_PROGNOSIS_DIR" / "home_energy.csv")) == 3
-    assert "Home energy per day" in (offline / "report.html").read_text(encoding="utf-8")
+    assert "What powers your home" in (offline / "report.html").read_text(encoding="utf-8")
 
 
 def test_full_run_without_home_use(offline, write_config):
     assert solar_pipeline.run_pipeline(write_config("location: Deinze\n"))
     assert not (offline / "PROGNOSIS_DIR" / "home_energy.csv").exists()
-    assert "Home energy per day" not in (offline / "report.html").read_text(encoding="utf-8")
+    assert "What powers your home" not in (offline / "report.html").read_text(encoding="utf-8")

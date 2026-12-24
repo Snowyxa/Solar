@@ -10,8 +10,9 @@ import pandas as pd
 import time
 import hashlib
 import json
-from .config import PROJECT_DIR, load_config
+from .config import DEFAULT_CONFIG, PROJECT_DIR, load_config
 from .home_energy import calculate_home_energy, summarize_home_energy
+from .open_meteo import fetch_open_meteo
 from .report import generate_html_report
 from .storage import write_snapshot_csv, upsert_history_csv
 
@@ -69,7 +70,7 @@ def fetch_html(url, max_retries, retry_delay, timeout):
 
 def find_url(location, base_url, fallback_url):
     """Find solar radiation URL for location"""
-    location_lower = location.lower().replace(' ', '-')
+    location_lower = str(location).lower().replace(' ', '-')
     urls = [
         f"{base_url}/solar-radiation/{location_lower}.html",
         f"{base_url}/solar-radiation/{location_lower.replace('-', '_')}.html",
@@ -81,6 +82,11 @@ def find_url(location, base_url, fallback_url):
         if html and ('solar' in html.lower() or 'radiation' in html.lower()):
             logger.info(f"Found: {url}")
             return url
+    
+    if fallback_url == DEFAULT_CONFIG['fallback_url'] and location_lower != 'deinze':
+        # The default fallback page is Deinze: wrong numbers for any other town.
+        logger.error(f"Tutiempo has no page for '{location}', or it cannot be reached.")
+        return None
     
     logger.warning(f"WARNING: no forecast page found for '{location}'.")
     logger.warning(f"The numbers below are for the fallback page: {fallback_url}")
@@ -377,6 +383,18 @@ def _log_home_energy(home_data, config):
                 f"To grid: {total['ToGrid_kWh']:.1f} kWh")
 
 
+def get_forecast(config):
+    """Get (daily, hourly) rows from the chosen source. Empty when it fails."""
+    def fetch(url):
+        return fetch_html(url, config['max_retries'], config['retry_delay'], config['timeout'])
+
+    if config['source'] == 'open-meteo':
+        return fetch_open_meteo(config['location'], fetch)
+    url = find_url(config['location'], config['base_url'], config['fallback_url'])
+    html = fetch(url) if url else None
+    return extract_forecast(html) if html else ([], [])
+
+
 def run_pipeline(config=None):
     """Run complete pipeline: scrape -> calculate -> export"""
     _setup_logging()
@@ -388,22 +406,10 @@ def run_pipeline(config=None):
     logger.info(f"Solar Pipeline - {location}")
     logger.info("=" * 50)
     
-    # Find URL
-    url = find_url(location, config['base_url'], config['fallback_url'])
-    if not url:
-        logger.error("Could not find URL for location")
-        return False
-    
-    # Fetch HTML
-    html = fetch_html(url, config['max_retries'], config['retry_delay'], config['timeout'])
-    if not html:
-        logger.error("Could not fetch forecast data")
-        return False
-    
-    # Extract forecast
-    daily_data, hourly_data = extract_forecast(html)
+    daily_data, hourly_data = get_forecast(config)
     if not daily_data:
-        logger.error("No forecast data found")
+        other = 'open-meteo' if config['source'] == 'tutiempo' else 'tutiempo'
+        logger.error(f"No forecast data found. You can try the other source: python main.py --source {other}")
         return False
     
     # Calculate prognosis

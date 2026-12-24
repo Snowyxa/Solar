@@ -12,10 +12,11 @@ pip install -r requirements.txt
 python main.py
 ```
 
-Then open `data/solar_report.html` in your browser.
+Then open `data/solar_report.html` in your browser. It has a dark mode button.
 
 Optional:
 - `python main.py --open` opens the report for you
+- `python main.py --source open-meteo` tries the other forecast source
 - `python main.py --soc 65` starts with the battery at 65%
 
 ## Configuration
@@ -23,6 +24,8 @@ Edit `config.yaml`:
 
 | Setting | Description |
 |---------|-------------|
+| `source` | **New:** where the forecast comes from (see below) |
+| `location` | Your town |
 | `home.daily_use_kwh` | **New:** kWh your home uses per day (0 = off) |
 | `battery.min_soc` | **New:** lowest battery level (%) |
 | `battery.max_soc` | **New:** highest battery level (%) |
@@ -35,6 +38,16 @@ Edit `config.yaml`:
 | `system.efficiency` | Inverter/wiring efficiency |
 
 An old `config.yaml` still works. Add the new settings to see the home energy part.
+
+## Forecast source
+You can choose where the forecast comes from, with `source` in `config.yaml`:
+
+| Source | Good to know |
+|--------|--------------|
+| `tutiempo` | The default, same as before |
+| `open-meteo` | Free weather service, no account needed. Shows about 14 days |
+
+The two can give different numbers. Try both, and keep the one closest to what your panels really make.
 
 ## How it works
 Each day:
@@ -55,3 +68,7 @@ It counts per day, not per hour, so you may still use a little grid power at nig
 | `data/history/` | Results from earlier runs |
 
 **Updating?** Older versions mixed up days in the hourly file. Delete `data/history/extracted/hourly_detail.csv` once to start clean.
+
+## Versions
+- `main`: this version, without a window. Good for automatic runs.
+- [`GuiVersion`](https://github.com/Snowyxa/Solar/tree/GuiVersion): the same, with a window and buttons.
