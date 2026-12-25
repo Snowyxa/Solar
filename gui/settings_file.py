@@ -1,5 +1,7 @@
 """Save settings to config.yaml without losing the notes in the file."""
 
+from __future__ import annotations
+
 import copy
 import re
 from pathlib import Path

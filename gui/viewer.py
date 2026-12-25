@@ -1,5 +1,7 @@
 """The Solar window: settings on the left, the answer, a chart and a table on the right."""
 
+from __future__ import annotations
+
 import copy
 import ctypes
 import json
